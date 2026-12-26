@@ -18,12 +18,19 @@ VAE then takes comfy-kitchen's tiled int8 GEMM (as the DiT does) instead of the 
 on, the attention layers of that VAE (and no other model) use rmsrope.py's Triton RMSNorm+RoPE for head dim 64 instead
 of comfy-kitchen's generic HIP kernel (~9x faster per call, closer to an fp32 reference). With fast_convrot_quant
 on, int8 GEMM inputs quantized while that VAE decodes go through convrot.py's Triton ConvRot quantizer (~3x faster).
+
+"Text Encoder Streaming": the text encoder runs with at most N GB in VRAM, its other layers streamed from RAM, so a
+prompt change does not move the diffusion model out of VRAM and back.
+
+"Save Video (ffmpeg)" (savevideo.py): Save Video with the encode in an ffmpeg subprocess (x264 fast, medium or
+veryfast).
 """
 import copy
 import threading
 import types
 
 import torch
+import comfy.model_management
 import comfy.model_patcher
 import comfy.sd
 import comfy.text_encoders.qwen_vl
@@ -319,6 +326,56 @@ class UnpinnedOffload:
         return (model, clip)
 
 
+TE_STREAM = "h3accel_te_stream_gb"
+_GIB = 1024 ** 3
+_LoadedModel = comfy.model_management.LoadedModel
+_model_memory_required = _LoadedModel.model_memory_required
+_model_load = _LoadedModel.model_load
+
+
+def _te_memory_required(self, device):
+    # a streamed text encoder asks for no room: load_models_gpu then frees only the inference reserve instead of
+    # moving the diffusion model out to make space for the whole encoder
+    if self.model.model_options.get(TE_STREAM) is not None:
+        return 0
+    return _model_memory_required(self, device)
+
+
+def _te_model_load(self, lowvram_model_memory=0, force_patch_weights=False):
+    budget = self.model.model_options.get(TE_STREAM)
+    if budget is not None:
+        cap = budget * _GIB
+        # 0 from load_models_gpu means "load it all"; a streamed encoder keeps at most `budget` GB in VRAM and the
+        # rest of its layers come from RAM on every encode (ComfyUI's lowvram path); 0.1 = nothing resident
+        lowvram_model_memory = max(0.1, min(lowvram_model_memory, cap) if lowvram_model_memory else cap)
+    return _model_load(self, lowvram_model_memory, force_patch_weights=force_patch_weights)
+
+
+_LoadedModel.model_memory_required = _te_memory_required
+_LoadedModel.model_load = _te_model_load
+
+
+class TextEncoderStreaming:
+    DESCRIPTION = ("Runs the CLIP / text encoder passing through without moving the diffusion model out of VRAM: "
+                   "at most vram_budget_gb of the encoder is kept on the card and its other layers stream from RAM "
+                   "on every encode. For a text encoder and a DiT that do not fit in VRAM together (LTX-2.5: Gemma 12B "
+                   "+ 22B DiT): a prompt change no longer unloads and reloads ~10 GB of the DiT.")
+    CATEGORY = "advanced/model"
+    RETURN_TYPES = ("CLIP",)
+    FUNCTION = "apply"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"clip": ("CLIP",),
+                             "vram_budget_gb": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 64.0, "step": 0.5,
+                                                          "tooltip": "VRAM the encoder may keep; 0 = stream all."})}}
+
+    def apply(self, clip, vram_budget_gb):
+        out = clip.clone()
+        out.patcher.model_options[TE_STREAM] = vram_budget_gb
+        return (out,)
+
+
 def _install_chunked_convs(model):
     """Give every 3x3x3 conv inside a Lightricks CausalConv3d a forward that can run in temporal slices. Inert unless
     _state.conv_chunk is set (only inside the decode of a VAE that went through the Chunked Conv3D node)."""
@@ -448,11 +505,17 @@ def _patch_h3_decoder_norm_out():
 
 _patch_h3_decoder_norm_out()
 
+from .savevideo import SaveVideoFFmpeg  # noqa: E402
+
 NODE_CLASS_MAPPINGS = {"MiniMaxH3TextEncoderBF16": MiniMaxH3TextEncoderBF16,
                        "MiniMaxH3VAELoaderBF16": MiniMaxH3VAELoaderBF16,
                        "H3UnpinnedOffload": UnpinnedOffload,
-                       "H3VAEChunkedConv3D": VAEChunkedConv3D}
+                       "H3VAEChunkedConv3D": VAEChunkedConv3D,
+                       "H3TextEncoderStreaming": TextEncoderStreaming,
+                       "H3SaveVideoFFmpeg": SaveVideoFFmpeg}
 NODE_DISPLAY_NAME_MAPPINGS = {"MiniMaxH3TextEncoderBF16": "Text Encoder BF16",
                               "MiniMaxH3VAELoaderBF16": "Load VAE (BF16)",
                               "H3UnpinnedOffload": "Unpinned Offload (fast model swap)",
-                              "H3VAEChunkedConv3D": "VAE Chunked Conv3D (LTX / H3 VAE)"}
+                              "H3VAEChunkedConv3D": "VAE Chunked Conv3D (LTX / H3 VAE)",
+                              "H3TextEncoderStreaming": "Text Encoder Streaming (keep DiT in VRAM)",
+                              "H3SaveVideoFFmpeg": "Save Video (ffmpeg)"}

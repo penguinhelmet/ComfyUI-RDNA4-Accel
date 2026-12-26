@@ -13,6 +13,8 @@ Formerly *ComfyUI-H3-R9700-Accel*. Saved workflows keep working: the node IDs di
 | [Load VAE (BF16)](#load-vae-bf16) | replaces **Load VAE** for the final video decode | bf16 VAE plus two Triton kernels |
 | [Unpinned Offload (fast model swap)](#unpinned-offload-fast-model-swap) | on MODEL and CLIP (H3 Image, LTX-2.5) | Faster swaps between the text encoder and the image model |
 | [VAE Chunked Conv3D (LTX / H3 VAE)](#vae-chunked-conv3d-ltx--h3-vae) | after **Load VAE** (LTX-2.5 conv video VAE, MiniMax H3 video VAE) | Runs each 3D convolution a few frames at a time: a third of the VRAM, no driver hangs, no 7 GB buffers in H3 reference-video encodes |
+| [Text Encoder Streaming](#text-encoder-streaming) | after **Load CLIP** / **Text Encoder BF16** | Streams the text encoder from RAM, so a prompt change does not push the diffusion model out of VRAM |
+| [Save Video (ffmpeg)](#save-video-ffmpeg) | replaces **Save Video** | Encodes the mp4 in an ffmpeg subprocess, about 2x faster at the same quality |
 
 <p>
 <img src="docs/nodes/text_encoder_bf16.png" alt="Text Encoder BF16 node" height="120">
@@ -64,7 +66,7 @@ git clone https://github.com/penguinhelmet/ComfyUI-RDNA4-Accel
 ```
 
 Restart ComfyUI. No extra Python packages are needed beyond what a ROCm ComfyUI already has (PyTorch with Triton,
-comfy-kitchen).
+comfy-kitchen). **Save Video (ffmpeg)** also uses the `ffmpeg` program if it is installed.
 
 ### Requirements
 
@@ -168,6 +170,44 @@ convolution on a few output frames at a time.
 - **MiniMax H3 video VAE** (encode and decode): encoding a reference video at the stage-2 size of a character-swap
   workflow asked for one 7.17 GiB column buffer and ran out of VRAM next to the loaded model. Through this node
   (4, 1.5) it fits, and two swap runs back to back pass. The memory factor also scales ComfyUI's encode estimate.
+
+## Text Encoder Streaming
+
+For a text encoder and a diffusion model that do not fit in VRAM together (MiniMax H3 video, LTX-2.5). Put it on the
+CLIP line, after **Load CLIP** or **Text Encoder BF16**.
+
+ComfyUI normally makes room for the whole text encoder, which moves part of the diffusion model to RAM on every prompt
+change and back again for sampling. Through this node the encoder asks for no room: at most `vram_budget_gb` of it
+stays on the card and its other layers stream from RAM on every encode.
+
+| Input | Default | What it does |
+|---|---|---|
+| `vram_budget_gb` | 0 | VRAM the encoder may keep. 0 streams every layer. |
+
+- Only the CLIP that passes through the node is affected. Remove or bypass the node to get stock loading back.
+- The encoder has to fit in system RAM.
+
+## Save Video (ffmpeg)
+
+A drop-in for **Save Video** that pipes the frames to `ffmpeg` instead of encoding inside the ComfyUI process. It
+writes the same kind of mp4: H.264 yuv420p BT.709, AAC audio, and the prompt / workflow embedded, so dropping the file
+on ComfyUI still loads the workflow.
+
+| Input | Default | What it does |
+|---|---|---|
+| `encoder` | x264 fast | `x264 fast`, `x264 medium` or `x264 veryfast` |
+| `crf` | 18 | Lower = higher quality, larger file |
+
+241 frames at 1440×832 with audio, CPU encode, PSNR against the source frames:
+
+| | Time | Size | PSNR |
+|---|---|---|---|
+| stock Save Video | 7.6 s | 5.4 MB | 42.0 dB |
+| x264 fast | 3.7 s | 5.7 MB | 42.2 dB |
+| x264 veryfast | 2.3 s | 4.9 MB | 41.7 dB |
+
+- Needs `ffmpeg` with libx264 on the `PATH`. Without `ffmpeg`, or for videos that are not plain 8-bit sRGB (loaded
+  files, HDR, 10-bit, alpha, odd sizes), the node uses ComfyUI's own save.
 
 ## Fixes applied on load
 
