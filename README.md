@@ -21,6 +21,8 @@ Formerly *ComfyUI-H3-R9700-Accel*. Saved workflows keep working: the node IDs di
 <img src="docs/nodes/load_vae_bf16.png" alt="Load VAE (BF16) node" height="120">
 <img src="docs/nodes/unpinned_offload.png" alt="Unpinned Offload node" height="120">
 <img src="docs/nodes/vae_chunked_conv3d.png" alt="VAE Chunked Conv3D node" height="120">
+<img src="docs/nodes/text_encoder_streaming.png" alt="Text Encoder Streaming node" height="120">
+<img src="docs/nodes/save_video_ffmpeg.png" alt="Save Video (ffmpeg) node" height="120">
 </p>
 
 ### Which node for which model
@@ -173,6 +175,8 @@ convolution on a few output frames at a time.
 
 ## Text Encoder Streaming
 
+<img src="docs/nodes/text_encoder_streaming.png" alt="Text Encoder Streaming node" width="460">
+
 For a text encoder and a diffusion model that do not fit in VRAM together (MiniMax H3 video, LTX-2.5). Put it on the
 CLIP line, after **Load CLIP** or **Text Encoder BF16**.
 
@@ -188,6 +192,8 @@ stays on the card and its other layers stream from RAM on every encode.
 - The encoder has to fit in system RAM.
 
 ## Save Video (ffmpeg)
+
+<img src="docs/nodes/save_video_ffmpeg.png" alt="Save Video (ffmpeg) node" width="400">
 
 A drop-in for **Save Video** that pipes the frames to `ffmpeg` instead of encoding inside the ComfyUI process. It
 writes the same kind of mp4: H.264 yuv420p BT.709, AAC audio, and the prompt / workflow embedded, so dropping the file
